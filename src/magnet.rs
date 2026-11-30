@@ -1,519 +1,331 @@
-use crate::{
-    mapper::TorrentMetaData,
-    peer::{Peer, PeerInfo},
-    tracker::{generate_peer_id, request_tracker},
-};
-use data_encoding::BASE32;
-use futures::future::join_all;
-use percent_encoding::percent_decode_str;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::time::Duration;
+
+use data_encoding::{BASE32, HEXLOWER_PERMISSIVE};
+use futures::{StreamExt, future, stream};
+use log::debug;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 use url::Url;
 
-const METADATA_PIECE_SIZE: usize = 16384; //metadata is chunked into 16kb pieces!
-const EXTENSION_HANDSHAKE_ID: usize = 0;
-const METADATA_EXTENSION_ID: usize = 1;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const PIECE_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::bencode;
+use crate::error::{Error, Result};
+use crate::peer::{Connection, Message, PeerId};
+use crate::torrent::{Hash, Torrent};
 
-//TODO: Add TorrentError to this module
-#[derive(Debug, Clone)]
-pub struct MagnetInfo {
-    pub info_hash: [u8; 20],
-    pub display_name: Option<String>,
+const METADATA_BLOCK: usize = 16 * 1024;
+const MAX_METADATA_SIZE: usize = 16 * 1024 * 1024;
+const LOCAL_METADATA_ID: u8 = 1;
+const EXTENDED_HANDSHAKE_ID: u8 = 0;
+const MSG_REQUEST: i64 = 0;
+const MSG_DATA: i64 = 1;
+const MSG_REJECT: i64 = 2;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_FETCHES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Magnet {
+    pub info_hash: Hash,
+    pub name: Option<String>,
     pub trackers: Vec<String>,
-    pub peers: Option<Vec<String>>,
+}
+
+impl FromStr for Magnet {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let url = Url::parse(s).map_err(|e| Error::InvalidMagnet(e.to_string()))?;
+        if url.scheme() != "magnet" {
+            return Err(Error::InvalidMagnet("not a magnet: URI".into()));
+        }
+
+        let mut info_hash = None;
+        let mut name = None;
+        let mut trackers = Vec::new();
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "xt" => {
+                    if let Some(hash) = value.strip_prefix("urn:btih:") {
+                        info_hash = Some(parse_info_hash(hash)?);
+                    }
+                }
+                "dn" => name = Some(value.into_owned()),
+                "tr" => trackers.push(value.into_owned()),
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            info_hash: info_hash
+                .ok_or_else(|| Error::InvalidMagnet("missing urn:btih info hash".into()))?,
+            name,
+            trackers,
+        })
+    }
+}
+
+fn parse_info_hash(encoded: &str) -> Result<Hash> {
+    let decoded = match encoded.len() {
+        40 => HEXLOWER_PERMISSIVE.decode(encoded.as_bytes()),
+        32 => BASE32.decode(encoded.to_ascii_uppercase().as_bytes()),
+        len => return Err(Error::InvalidMagnet(format!("info hash has length {len}"))),
+    };
+    decoded
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| Error::InvalidMagnet(format!("malformed info hash {encoded:?}")))
+}
+
+impl Magnet {
+    /// Downloads the info dictionary from the first of `peers` that serves it (BEP 9)
+    /// and combines it with the magnet's trackers.
+    pub async fn fetch_torrent(&self, peers: &[SocketAddr], peer_id: PeerId) -> Result<Torrent> {
+        let info_hash = self.info_hash;
+        let info = stream::iter(peers.iter().copied())
+            .map(|addr| async move {
+                let attempt = async {
+                    let conn = Connection::connect(addr, info_hash, peer_id).await?;
+                    download_metadata(conn, info_hash).await
+                };
+                let result = match timeout(FETCH_TIMEOUT, attempt).await {
+                    Ok(result) => result,
+                    Err(elapsed) => Err(elapsed.into()),
+                };
+                result
+                    .inspect_err(|e| debug!("metadata from {addr}: {e}"))
+                    .ok()
+            })
+            .buffer_unordered(MAX_CONCURRENT_FETCHES)
+            .filter_map(future::ready)
+            .next()
+            .await
+            .ok_or(Error::MetadataUnavailable)?;
+        Torrent::from_info(&info, self.trackers.clone())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ExtensionHandshake {
-    m: HashMap<String, i64>,
-    metadata_size: Option<i64>,
+struct ExtendedHandshake {
+    #[serde(default)]
+    m: BTreeMap<String, i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    v: Option<String>,
+    metadata_size: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct MetaDataMessage {
+struct MetadataMessage {
     msg_type: i64,
     piece: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     total_size: Option<i64>,
 }
 
-impl MagnetInfo {
-    pub async fn to_torrent_metadata(&self) -> Result<TorrentMetaData, Box<dyn std::error::Error>> {
-        let mut all_peers = HashSet::new();
-
-        println!(
-            "Attempting to get peers from {} trackers",
-            self.trackers.len()
-        );
-        for tracker in &self.trackers {
-            println!("Trying tracker: {}", tracker);
-            match request_tracker(tracker, &self.info_hash, 0).await {
-                Ok(peers) => {
-                    peers.iter().for_each(|x| {
-                        all_peers.insert(x.clone());
-                    });
-                }
-                Err(e) => {
-                    println!("Failed to get peers from tracker {}: {}", tracker, e);
-                    continue;
-                }
-            }
-        }
-
-        if all_peers.is_empty() {
-            return Err("Could not get any peers from any tracker".into());
-        }
-
-        println!("Total peers collected: {}", all_peers.len());
-        match self.fetch_metadata_from_peers(&all_peers).await {
-            Ok(metadata_bytes) => {
-                let torrent_metadata: TorrentMetaData = serde_bencode::from_bytes(&metadata_bytes)
-                    .map_err(|e| format!("Failed to decode metadata: {}", e))?;
-                Ok(torrent_metadata)
-            }
-            Err(e) => Err(format!(
-                "Failed to get metadata from {} peers: {}",
-                all_peers.len(),
-                e
-            )
-            .into()),
-        }
+async fn download_metadata<S>(mut conn: Connection<S>, info_hash: Hash) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !conn.remote.supports_extensions() {
+        return Err(Error::Protocol("peer does not support extensions".into()));
     }
 
-    pub async fn fetch_metadata_from_peer(
-        &self,
-        peer_info: &PeerInfo,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut peer = Peer::new(peer_info.ip.clone(), peer_info.port);
+    let ours = ExtendedHandshake {
+        m: BTreeMap::from([("ut_metadata".to_owned(), i64::from(LOCAL_METADATA_ID))]),
+        metadata_size: None,
+    };
+    conn.send(Message::Extended {
+        id: EXTENDED_HANDSHAKE_ID,
+        payload: serde_bencode::to_bytes(&ours)?,
+    })
+    .await?;
 
-        match peer.connect().await {
-            Ok(_) => println!(
-                "Connected to peer: {}:{}",
-                peer.peer_info.ip.clone(),
-                peer.peer_info.port
-            ),
-            Err(e) => println!(
-                "Failed to connect to peer {}:{} - {}",
-                peer.peer_info.ip.clone(),
-                peer_info.port,
-                e
-            ),
-        }
+    let theirs: ExtendedHandshake =
+        serde_bencode::from_bytes(&recv_extended(&mut conn, EXTENDED_HANDSHAKE_ID).await?)?;
+    let remote_id = theirs
+        .m
+        .get("ut_metadata")
+        .and_then(|&id| u8::try_from(id).ok())
+        .filter(|&id| id != 0)
+        .ok_or_else(|| Error::Protocol("peer does not support ut_metadata".into()))?;
+    let size = theirs
+        .metadata_size
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|&size| size > 0 && size <= MAX_METADATA_SIZE)
+        .ok_or_else(|| Error::Protocol("peer sent an invalid metadata size".into()))?;
 
-        let peer_id = generate_peer_id();
-
-        match peer.handshake(self.info_hash, peer_id).await {
-            Ok(_) => println!("Handshake successful!"),
-            Err(e) => println!("Handshake failed: {}", e),
-        }
-
-        let mut extension_handshake = HashMap::new();
-        extension_handshake.insert("ut_metadata".to_string(), METADATA_EXTENSION_ID as i64);
-
-        let handshake_msg = ExtensionHandshake {
-            m: extension_handshake,
-            metadata_size: None,
-            v: Some("RU0001".to_string()),
-        };
-
-        let handshake_bytes = serde_bencode::to_bytes(&handshake_msg).unwrap();
-
-        self.send_extension_message(&mut peer, EXTENSION_HANDSHAKE_ID as u8, &handshake_bytes)
-            .await?;
-
-        let response = timeout(HANDSHAKE_TIMEOUT, peer.receive_msg())
-            .await
-            .unwrap()?;
-
-        if response[0] != 20 {
-            return Err("Invalid Extension message".into());
-        }
-
-        let handshake_resp: ExtensionHandshake = serde_bencode::from_bytes(&response[2..])
-            .map_err(|e| format!("Failed handshake mapping :{}", e))
-            .unwrap();
-
-        let metadata_size = handshake_resp
-            .metadata_size
-            .ok_or("No metadata received!")
-            .unwrap();
-        let num_pieces =
-            (metadata_size + METADATA_PIECE_SIZE as i64 - 1) / (METADATA_PIECE_SIZE as i64);
-
-        // Request all metadata pieces
-        let mut metadata = vec![0u8; metadata_size as usize];
-
-        for piece in 0..num_pieces {
-            let start = piece as usize * METADATA_PIECE_SIZE;
-            let end = std::cmp::min(start + METADATA_PIECE_SIZE, metadata_size as usize);
-
-            let piece_data = self.get_piece_resp(piece, &mut peer, start, end).await?;
-
-            metadata[start..end].copy_from_slice(&piece_data);
-        }
-
-        // Verify metadata hash matches info_hash
-        let mut hasher = Sha1::new();
-        Digest::update(&mut hasher, &metadata);
-        //hasher.update(&metadata);
-        let hash: [u8; 20] = hasher.finalize().into();
-
-        if hash != self.info_hash {
-            return Err("Metadata hash mismatch".into());
-        }
-
-        Ok(metadata)
-    }
-
-    async fn get_piece_resp(
-        &self,
-        piece: i64,
-        peer: &mut Peer,
-        start: usize,
-        end: usize,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let msg = MetaDataMessage {
-            msg_type: 0, // request
-            piece,
+    let mut metadata = Vec::with_capacity(size);
+    for piece in 0..size.div_ceil(METADATA_BLOCK) {
+        let request = MetadataMessage {
+            msg_type: MSG_REQUEST,
+            piece: piece as i64,
             total_size: None,
         };
-
-        let msg_bytes = serde_bencode::to_bytes(&msg)?;
-        self.send_extension_message(peer, METADATA_EXTENSION_ID as u8, &msg_bytes)
-            .await?;
-
-        // Wait for piece response
-        let piece_data = timeout(PIECE_TIMEOUT, peer.receive_msg()).await??;
-
-        if piece_data[0] != 20 {
-            return Err("Invalid metadata piece response".into());
-        }
-
-        // Extract and validate piece data
-        Ok(piece_data[2..end - start + 2].to_vec())
-    }
-
-    pub async fn fetch_metadata_from_peers(
-        &self,
-        peers: &HashSet<PeerInfo>,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let max_concurrent = 10;
-
-        let mut handles = Vec::with_capacity(std::cmp::min(peers.len(), max_concurrent));
-
-        for peer in peers.iter().take(max_concurrent) {
-            let peer_info = peer.clone();
-            let self_clone = self.clone();
-
-            let handle = tokio::spawn(async move {
-                match self_clone.fetch_metadata_from_peer(&peer_info).await {
-                    Ok(metadata) => Some((peer_info.clone(), metadata)),
-                    Err(_) => None,
-                }
-            });
-            handles.push(handle);
-        }
-
-        let results = join_all(handles).await;
-
-        let mut valid_metadata = HashSet::new();
-        let mut metadata_count = HashMap::new();
-
-        for result in results {
-            if let Ok(Some((_peer_info, metadata))) = result {
-                let metadata_hash = {
-                    let mut hasher = Sha1::new();
-                    Digest::update(&mut hasher, &metadata);
-                    hasher.finalize().to_vec()
-                };
-                valid_metadata.insert((metadata_hash.clone(), metadata.clone()));
-                *metadata_count.entry(metadata_hash).or_insert(0) += 1
-            }
-        }
-        if let Some((most_common_hash, _)) = metadata_count.iter().max_by_key(|&(_, count)| count)
-            && let Some((_, metadata)) = valid_metadata
-                .iter()
-                .find(|(hash, _)| hash == most_common_hash)
-        {
-            return Ok(metadata.clone());
-        }
-        Err("failed to get consistent emtadata from peers".into())
-    }
-
-    async fn send_extension_message(
-        &self,
-        peer: &mut Peer,
-        extension_id: u8,
-        payload: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let msg_len = 2 + payload.len();
-        let mut message = Vec::with_capacity(4 + msg_len);
-
-        message.extend_from_slice(&(msg_len as u32).to_be_bytes());
-        message.push(20); // Extension message ID
-        message.push(extension_id);
-        message.extend_from_slice(payload);
-
-        peer.send_msg(&message).await?;
-        Ok(())
-    }
-
-    /// parses the link to extract info-hash, display-name(optiona), tracker urls and peer info!
-    pub fn parse(magnet_url: &str) -> Result<MagnetInfo, Box<dyn std::error::Error>> {
-        let url = Url::parse(magnet_url)?;
-
-        // Get all query parameters, including duplicates
-        let params: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-
-        let info_hash = if let Some((_, xt)) = params.iter().find(|(k, _)| k == "xt") {
-            if let Some(hash) = xt.strip_prefix("urn:btih:") {
-                if hash.len() == 40 {
-                    let mut result = [0u8; 20];
-                    hex::decode_to_slice(hash, &mut result)?;
-                    result
-                } else if hash.len() == 32 {
-                    let mut result = [0u8; 20];
-                    let decoded = BASE32.decode(hash.as_bytes())?;
-                    result.copy_from_slice(&decoded);
-                    result
-                } else {
-                    return Err("Invalid info hash".into());
-                }
-            } else {
-                return Err("Invalid xt parameter".into());
-            }
-        } else {
-            return Err("Missing xt parameter".into());
-        };
-
-        let display_name = params
-            .iter()
-            .find(|(k, _)| k == "dn")
-            .map(|(_, v)| percent_decode_str(v).decode_utf8_lossy().into_owned());
-
-        // Collect all trackers (tr parameters)
-        let trackers = params
-            .iter()
-            .filter(|(k, _)| k == "tr")
-            .map(|(_, v)| percent_decode_str(v).decode_utf8_lossy().into_owned())
-            .collect::<Vec<String>>();
-
-        println!("Found {} trackers in magnet link:", trackers.len());
-        for tracker in &trackers {
-            println!("  - {}", tracker);
-        }
-
-        let peers = Some(
-            params
-                .iter()
-                .filter(|(k, _)| k.starts_with("x.pe"))
-                .map(|(_, v)| percent_decode_str(v).decode_utf8_lossy().into_owned())
-                .collect(),
-        );
-
-        Ok(MagnetInfo {
-            info_hash,
-            display_name,
-            trackers,
-            peers,
+        conn.send(Message::Extended {
+            id: remote_id,
+            payload: serde_bencode::to_bytes(&request)?,
         })
-    }
-    //TODO:: Modify the magnet structure to handle offsets
+        .await?;
 
-    //pub async fn download(&self, output_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
-    //    println!("Fetching metadata from the magnet link!");
-    //
-    //    let metadata = self
-    //        .to_torrent_metadata()
-    //        .await
-    //        .expect("Failed to convert the link to metadata!");
-    //
-    //    println!("Getting the peer list...!");
-    //
-    //    let peers = request_peers(&metadata)
-    //        .await
-    //        .expect("Failed to request peers from magnet link metadata!");
-    //    if peers.is_empty() {
-    //        return Err("No peer is available!".into());
-    //    }
-    //
-    //    tokio::fs::create_dir_all(output_dir)
-    //        .await
-    //        .expect("Failed to create a directory!");
-    //
-    //    let pieces_length = metadata.get_pieces_length();
-    //    let pieces_hashes = metadata.get_pieces_hashes();
-    //    let file_structure = metadata.get_file_structure();
-    //    let total_pieces = pieces_hashes.len();
-    //
-    //    println!("Starting the download of {} pieces...!", total_pieces);
-    //
-    //    let mut good_peer = None;
-    //    for peer in peers {
-    //        let mut tmp_peer = Peer::new(peer.ip.clone(), peer.port);
-    //
-    //        match tmp_peer.connect().await {
-    //            Ok(_) => {
-    //                println!("Connected to {}:{}", peer.ip.clone(), peer.port);
-    //                let info_hash = metadata
-    //                    .calculate_info_hash()
-    //                    .expect("Failed to calculate the info hash!");
-    //                match tmp_peer.handshake(info_hash, generate_peer_id()).await {
-    //                    Ok(_) => {
-    //                        println!("Handshake successful!");
-    //                        good_peer = Some(tmp_peer);
-    //                        break;
-    //                    }
-    //                    Err(e) => {
-    //                        println!("Handshake Failed! {}", e);
-    //                        continue;
-    //                    }
-    //                }
-    //            }
-    //            Err(_) => {
-    //                println!("Failed to connect to the peer!");
-    //                continue;
-    //            }
-    //        }
-    //    }
-    //    let mut peer = good_peer.ok_or("Could not find a peer!").unwrap();
-    //
-    //    for (piece_index, piece_hash) in pieces_hashes.iter().enumerate() {
-    //        println!("Downloading {}/{} ... ", piece_index + 1, total_pieces);
-    //        let file_path = format!("{}/piece_{}", output_dir, piece_index);
-    //        match peer
-    //            .request_piece(piece_index as u32, pieces_length as u32, &file_path)
-    //            .await
-    //        {
-    //            Ok(_) => {
-    //                let piece_data = tokio::fs::read(file_path.as_str())
-    //                    .await
-    //                    .expect("Failed to read the file");
-    //                let mut hasher = Sha1::new();
-    //                Digest::update(&mut hasher, &piece_data);
-    //                let downloaded_data: [u8; 20] = hasher.finalize().into();
-    //                if &downloaded_data != piece_hash {
-    //                    return Err(
-    //                        format!("Piece {} hash verification failed!", piece_index).into()
-    //                    );
-    //                }
-    //                println!("Piece {} verified sucessfully!", piece_index);
-    //            }
-    //            Err(e) => {
-    //                return Err(format!("Failed to receive piece {}: {}", piece_index, e).into());
-    //            }
-    //        }
-    //    }
-    //    println!("Reconstructing the file tree..");
-    //    for (file_path, file_length) in file_structure {
-    //        let output_path = format!("{}/{}", output_dir, file_path);
-    //        if let Some(parent) = Path::new(&output_path).parent() {
-    //            tokio::fs::create_dir_all(parent).await?;
-    //        }
-    //        let mut output_file = tokio::fs::File::create(&output_path)
-    //            .await
-    //            .expect("Failed to create output file!");
-    //        let mut bytes_written = 0i64;
-    //
-    //        while bytes_written < file_length {
-    //            let piece_index = (bytes_written / pieces_length as i64) as usize;
-    //            let piece_path = format!("{}/piece_{}", output_dir, piece_index);
-    //            let mut piece_data = tokio::fs::File::open(&piece_path).await?;
-    //
-    //            let offset = bytes_written % pieces_length as i64;
-    //            piece_data
-    //                .seek(std::io::SeekFrom::Start(offset as u64))
-    //                .await
-    //                .unwrap();
-    //
-    //            let bytes_to_write =
-    //                std::cmp::min(pieces_length as i64 - offset, file_length - bytes_written)
-    //                    as usize;
-    //            let mut buffer = vec![0u8; bytes_to_write];
-    //            piece_data.read_exact(&mut buffer).await?;
-    //            output_file.write_all(&buffer).await?;
-    //
-    //            bytes_written += bytes_to_write as i64;
-    //        }
-    //    }
-    //    for piece_index in 0..total_pieces {
-    //        let piece_path = format!("{}/piece_{}", output_dir, piece_index);
-    //        tokio::fs::remove_file(piece_path).await?;
-    //    }
-    //    println!("Download Completed Successfully!");
-    //    Ok(())
-    //}
+        let payload = recv_extended(&mut conn, LOCAL_METADATA_ID).await?;
+        let header_len = bencode::value_len(&payload)
+            .ok_or_else(|| Error::Protocol("malformed metadata message".into()))?;
+        let header: MetadataMessage = serde_bencode::from_bytes(&payload[..header_len])?;
+        match header.msg_type {
+            MSG_DATA if header.piece == piece as i64 => {}
+            MSG_REJECT => return Err(Error::Protocol("peer rejected metadata request".into())),
+            _ => return Err(Error::Protocol("unexpected metadata message".into())),
+        }
+
+        let block = &payload[header_len..];
+        let expected = METADATA_BLOCK.min(size - piece * METADATA_BLOCK);
+        if block.len() != expected {
+            return Err(Error::Protocol("metadata block has the wrong size".into()));
+        }
+        metadata.extend_from_slice(block);
+    }
+
+    if Sha1::digest(&metadata).as_slice() != info_hash {
+        return Err(Error::Protocol(
+            "metadata does not match the info hash".into(),
+        ));
+    }
+    Ok(metadata)
+}
+
+async fn recv_extended<S>(conn: &mut Connection<S>, wanted: u8) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        if let Message::Extended { id, payload } = conn.recv().await?
+            && id == wanted
+        {
+            return Ok(payload);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+    use crate::peer::generate_peer_id;
+
+    const HASH_HEX: &str = "c9e15763f722f23e98a29decdfae341b98d53056";
 
     #[test]
-    fn test_magnet_parser() {
-        let magnet = "magnet:?xt=urn:btih:12451f81a977a2d8bb402f21cd643422c5d4c50a&dn=The.Agency.2024.S01E05.WEB.x264-TORRENTGALAXY&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.cyberia.is%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.birkenwald.de%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.moeking.me%3A6969%2Fannounce&tr=udp%3A%2F%2Fipv4.tracker.harry.lu%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.tiny-vps.com%3A6969%2Fannounce";
-
-        let result = MagnetInfo::parse(magnet).unwrap();
-
+    fn parses_hex_magnet() {
+        let magnet: Magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=Some+Name&tr=udp%3A%2F%2Ft.example%3A6969&tr=http%3A%2F%2Fa.example%2Fannounce",
+            HASH_HEX.to_uppercase()
+        )
+        .parse()
+        .unwrap();
         assert_eq!(
-            result.display_name.unwrap().as_str(),
-            "The.Agency.2024.S01E05.WEB.x264-TORRENTGALAXY"
+            magnet.info_hash.to_vec(),
+            HEXLOWER_PERMISSIVE.decode(HASH_HEX.as_bytes()).unwrap()
+        );
+        assert_eq!(magnet.name.as_deref(), Some("Some Name"));
+        assert_eq!(
+            magnet.trackers,
+            vec!["udp://t.example:6969", "http://a.example/announce"]
         );
     }
+
     #[test]
-    fn test_base32_magnet() {
-        let magnet = "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Test&tr=udp%3A%2F%2Ftracker.example.org%3A6969";
-        let magnet_info = MagnetInfo::parse(magnet).unwrap();
-        assert!(magnet_info.info_hash.len() == 20);
+    fn parses_base32_magnet() {
+        let hash = [0x5A; 20];
+        let encoded = BASE32.encode(&hash).to_lowercase();
+        let magnet: Magnet = format!("magnet:?xt=urn:btih:{encoded}").parse().unwrap();
+        assert_eq!(magnet.info_hash, hash);
+        assert!(magnet.trackers.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_magnets() {
+        for input in [
+            "http://example.com",
+            "magnet:?dn=missing-hash",
+            "magnet:?xt=urn:btih:abc",
+            "magnet:?xt=urn:btih:zz15763f722f23e98a29decdfae341b98d53056",
+        ] {
+            assert!(
+                matches!(input.parse::<Magnet>(), Err(Error::InvalidMagnet(_))),
+                "{input}"
+            );
+        }
+    }
+
+    async fn serve_metadata<S>(mut conn: Connection<S>, metadata: Vec<u8>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let handshake = ExtendedHandshake {
+            m: BTreeMap::from([("ut_metadata".to_owned(), 3)]),
+            metadata_size: Some(metadata.len() as i64),
+        };
+        conn.send_all([
+            Message::Bitfield(vec![0xFF]),
+            Message::Extended {
+                id: 0,
+                payload: serde_bencode::to_bytes(&handshake).unwrap(),
+            },
+        ])
+        .await
+        .unwrap();
+
+        while let Ok(message) = conn.recv().await {
+            let Message::Extended { id: 3, payload } = message else {
+                continue;
+            };
+            let request: MetadataMessage = serde_bencode::from_bytes(&payload).unwrap();
+            let start = request.piece as usize * METADATA_BLOCK;
+            let end = (start + METADATA_BLOCK).min(metadata.len());
+            let header = MetadataMessage {
+                msg_type: MSG_DATA,
+                piece: request.piece,
+                total_size: Some(metadata.len() as i64),
+            };
+            let mut payload = serde_bencode::to_bytes(&header).unwrap();
+            payload.extend_from_slice(&metadata[start..end]);
+            conn.send(Message::Extended {
+                id: LOCAL_METADATA_ID,
+                payload,
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn fetch_from_fake_peer(metadata: Vec<u8>, info_hash: Hash) -> Result<Vec<u8>> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let seeder = tokio::spawn(async move {
+            let conn = Connection::handshake(server, info_hash, generate_peer_id())
+                .await
+                .unwrap();
+            serve_metadata(conn, metadata).await;
+        });
+        let conn = Connection::handshake(client, info_hash, generate_peer_id()).await?;
+        let result = download_metadata(conn, info_hash).await;
+        seeder.abort();
+        result
     }
 
     #[tokio::test]
-    async fn test_fetch_metadata_from_peers() {
-        let magnet = "magnet:?xt=urn:btih:678BC6AC22A5BEFAC6BBC50834E91D4F9755DEE4&dn=Dragon%26%23039%3Bs+Dogma+2+%28Dev+Build+v1.0.0.1%2C+MULTi14%29+%5BFitGirl+Repack%2C+Selective+Download+-+from+38.4+GB%5D%5D&tr=udp%3A%2F%2Fopentor.net%3A6969&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Ftracker.theoks.net%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.ccp.ovh%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=http%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=https%3A%2F%2Ftracker.tamersunion.org%3A443%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.bt4g.com%3A2095%2Fannounce&tr=udp%3A%2F%2Fbt2.archive.org%3A6969%2Fannounce&tr=udp%3A%2F%2Fbt1.archive.org%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.filemail.com%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker1.bt.moack.co.kr%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=http%3A%2F%2Ftracker.openbittorrent.com%3A80%2Fannounce&tr=udp%3A%2F%2Fopentracker.i2p.rocks%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.internetwarriors.net%3A1337%2Fannounce&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969%2Fannounce&tr=udp%3A%2F%2Fcoppersurfer.tk%3A6969%2Fannounce&tr=udp%3A%2F%2Ftracker.zer0day.to%3A1337%2Fannounce";
+    async fn downloads_multi_block_metadata() {
+        let metadata: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
+        let info_hash = Sha1::digest(&metadata).into();
+        let fetched = fetch_from_fake_peer(metadata.clone(), info_hash)
+            .await
+            .unwrap();
+        assert_eq!(fetched, metadata);
+    }
 
-        let magnet_info = MagnetInfo::parse(magnet).unwrap();
-        println!("Getting the peers from trackers...");
-
-        let mut peers = HashSet::new();
-        for tracker in &magnet_info.trackers {
-            match request_tracker(tracker, &magnet_info.info_hash, 0).await {
-                Ok(peer_vec) => {
-                    println!("Got {} number of peers from {}", peer_vec.len(), tracker);
-                    peers.extend(peer_vec);
-                }
-                Err(e) => {
-                    println!("Failed to get peers from tracker {}, {}", tracker, e);
-                    continue;
-                }
-            }
-        }
-
-        if peers.is_empty() {
-            panic!("could not find any peers");
-        }
-        println!("Testing with {} unique peers", peers.len());
-
-        match magnet_info.fetch_metadata_from_peers(&peers).await {
-            Ok(metadata) => {
-                println!("Fetched metadata {} bytes", metadata.len());
-                assert!(!metadata.is_empty(), "Metadata should not be empty");
-            }
-            Err(e) => {
-                panic!("Failed to fetch metadata {}", e);
-            }
-        }
+    #[tokio::test]
+    async fn rejects_metadata_with_wrong_hash() {
+        let result = fetch_from_fake_peer(vec![1; 100], [0; 20]).await;
+        assert!(matches!(result, Err(Error::Protocol(_))));
     }
 }

@@ -3,24 +3,29 @@ name = "torrent"
 version = "0.1.0"
 authors = ["sardashtisoroosh@gmail.com"]
 edition = "2024"
-
-
+rust-version = "1.88"
+description = "A command-line BitTorrent client for .torrent files, torrent URLs and magnet links"
+repository = "https://github.com/Soroushsrd/Torrs"
 
 [dependencies]
-serde = { version = "1.0.210", features = ["derive"] }
-env_logger = "0.11.5"
-serde_json = "1.0.128"
-sha1 = "0.10.6"
-base64 = "0.22.1"
-rand = "0.8.5"
-url = "2.5.2"
-reqwest = "0.12.8"
-serde_bencode = "0.2.4"
-log = "0.4.22"
-tokio = { version = "1.40.0", features = ["full"] }
-serde_bytes = "0.11.15"
-hex = "0.4.3"
-percent-encoding = "2.3.1"
-data-encoding = "2.3.1"
-futures = "0.3.31"
-clap = { version = "4.6.1", features = ["derive"] }
+bytes = "1"
+clap = { version = "4.6", features = ["derive"] }
+data-encoding = "2.6"
+env_logger = "0.11"
+futures = "0.3"
+indicatif = "0.18"
+log = "0.4"
+percent-encoding = "2.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_bencode = "0.2"
+serde_bytes = "0.11"
+sha1 = "0.10"
+thiserror = "2"
+tokio = { version = "1.40", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3"
