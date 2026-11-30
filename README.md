@@ -1,85 +1,81 @@
-Approaching a torrent downloader from a microservice architecture perspective is an interesting way to modularize the system and potentially make it more scalable and maintainable. Here's a breakdown of potential microservices for a torrent downloading system:
+# Torrs
 
+A command-line BitTorrent client written in Rust. Give it `.torrent` files, links to `.torrent` files, or magnet links, and it downloads the content to a directory.
 
+## Features
 
-```mermaid
-graph TD
-    A[API Gateway] --> B[Torrent Parser Service]
-    A --> C[Peer Discovery Service]
-    A --> D[Download Manager Service]
-    A --> E[File Storage Service]
-    A --> F[User Management Service]
-    C --> G[Tracker Communication Service]
-    C --> H[DHT Service]
-    D --> I[Peer Connection Service]
-    D --> J[Piece Selection Service]
-    E --> K[File Assembly Service]
+- Accepts local `.torrent` files, `http(s)` URLs of `.torrent` files, and magnet links (hex or base32 info hashes)
+- Finds peers through HTTP(S) and UDP trackers
+- Fetches metadata for magnet links from peers (BEP 9 / BEP 10)
+- Downloads from up to 40 peers at a time, keeping several block requests in flight per peer
+- Checks every piece against its SHA-1 hash and drops peers that send bad data
+- Writes single-file and multi-file torrents directly into their final layout
+- Shows a progress bar with transfer rate, ETA and connected peers
 
+## Installation
+
+Requires Rust 1.88 or newer.
+
+```sh
+cargo install --git https://github.com/Soroushsrd/Torrs
 ```
 
-Let's break down each of these services and their responsibilities:
+Or build from a clone:
 
-1. API Gateway:
-    - [ ] Handles external requests
-    - [ ] Routes requests to appropriate microservices
-    - [ ] Manages authentication and rate limiting
+```sh
+cargo build --release
+# binary: target/release/torrent
+```
 
-2. Torrent Parser Service:
-    - [x] Parses .torrent files and magnet links
-    - [x] Extracts metadata (file info, trackers, piece hashes)
+## Usage
 
-3. Peer Discovery Service:
-    - [x] Coordinates peer discovery methods
-    - [ ] Interfaces with Tracker Communication and DHT services
+```
+torrent [OPTIONS] <SOURCE>...
 
-4. Tracker Communication Service:
-    - [x] Communicates with trackers to get peer lists
-    - [x] Handles tracker protocol specifics
+Arguments:
+  <SOURCE>...  .torrent file paths, http(s) URLs of .torrent files, or magnet links
 
-5. DHT (Distributed Hash Table) Service:
-    - [ ] Implements DHT protocol for trackerless torrents
-    - [ ] Manages DHT node connections and queries
+Options:
+  -o, --output <DIR>  Directory to save downloads into [default: .]
+  -h, --help          Print help
+  -V, --version       Print version
+```
 
-6. Download Manager Service:
-    - [x] Orchestrates the overall download process
-    - [x] Manages download queues and priorities
+Examples:
 
-7. Peer Connection Service:
-    - [x] Establishes and manages connections to peers
-    - [x] Implements BitTorrent protocol messaging
+```sh
+# Local .torrent file into the current directory
+torrent ubuntu.iso.torrent
 
-8. Piece Selection Service:
-    - [x] Implements piece selection algorithms (e.g., rarest first)
-    - [x] Tracks piece availability across peers
+# Torrent URL into ~/Downloads
+torrent -o ~/Downloads https://example.com/file.torrent
 
-9. File Storage Service:
-    - [x] Handles writing downloaded pieces to disk
-    - [x] Manages file allocation and disk space
+# Magnet link (quote it so the shell leaves the & characters alone)
+torrent -o ~/Downloads 'magnet:?xt=urn:btih:<info-hash>&tr=udp%3A%2F%2Ftracker.example.org%3A1337'
 
-10. File Assembly Service:
-    - [x] Assembles downloaded pieces into complete files
-    - [x] Verifies file integrity
+# Several sources, downloaded one after another
+torrent -o ~/Downloads a.torrent b.torrent 'magnet:?xt=urn:btih:<info-hash>&tr=...'
+```
 
-11. User Management Service:
-    - [ ] Handles user accounts, if applicable
-    - [ ] Manages user preferences and download history
+A single-file torrent is saved as `<DIR>/<name>`, and a multi-file torrent as `<DIR>/<name>/...`. The command exits with a non-zero status if any source fails.
 
-Each of these services could be implemented as a separate microservice, potentially in different languages or using different technologies as appropriate. They would communicate via APIs, possibly using REST or gRPC.
+Set `RUST_LOG` for diagnostics, e.g. `RUST_LOG=torrent=debug torrent file.torrent`.
 
-Key considerations for this architecture:
+## Limitations
 
-1. Service Discovery: Implement a way for services to find and communicate with each other.
+- Download only: it does not upload or keep seeding after the download finishes.
+- No DHT or peer exchange, so magnet links need at least one working tracker (`tr=`).
+- Interrupted downloads start over; partial data is not resumed.
+- Web seeds (`url-list`) are not used.
 
-2. Data Consistency: Ensure data consistency across services, especially for shared state like download progress.
+## Development
 
-3. Fault Tolerance: Design each service to be resilient and the overall system to handle partial failures.
+```sh
+cargo test                                   # unit and integration tests (no network needed)
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
 
-4. Scalability: Design services to be independently scalable based on load.
+The integration tests in `tests/download.rs` run full downloads against local fake seeders, including one that serves corrupt data.
 
-5. Monitoring and Logging: Implement comprehensive logging and monitoring across all services.
-
-6. Security: Ensure secure communication between services and proper access controls.
-
-7. Testing: Implement thorough unit and integration testing for each service and the system as a whole.
-
-
+CI runs formatting, clippy and tests on Linux, macOS and Windows. Pushing a `v*` tag builds release binaries for those platforms and attaches them to a GitHub release.
